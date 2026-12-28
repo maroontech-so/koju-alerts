@@ -81,6 +81,7 @@ def format_alert(alert: dict, reminder: bool = False) -> str:
             "<b>Do not rely on the previous levels.</b>",
             "Open the updated source post before acting.",
             "",
+            f"<b>Source channel:</b> {esc(alert.get('source_channel'))}",
             f'🔗 <a href="{esc(alert.get("source_url"))}">Open updated original post</a>',
             "",
             "<i>Automated correction notice. Verify the source.</i>",
@@ -114,7 +115,11 @@ def format_alert(alert: dict, reminder: bool = False) -> str:
         "",
         "━━━━━━━━━━━━━━━━━━━━━━━━━",
         f"✅ AI-verified · Confidence {confidence}%",
-        f'🔗 <a href="{esc(alert.get("source_url"))}">Open original KOJOFOREX post</a>',
+    ])
+    if alert.get("source_channel"):
+        lines.append(f"📡 <b>Source:</b> {esc(alert.get('source_channel'))}")
+    lines.extend([
+        f'🔗 <a href="{esc(alert.get("source_url"))}">Open original source post</a>',
         "",
         "<i>Manage your risk. Verify every level against the original post. "
         "Not financial advice.</i>",
@@ -230,8 +235,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔔 <b>KOJO ALERTS ACTIVATED</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"Welcome, {esc(user.first_name or 'trader')}.\n\n"
-        "You are now subscribed to <b>real-time trade signals</b> from "
-        "<b>@kojoforextrades</b>. Every validated BUY/SELL setup arrives here "
+        "You are now subscribed to <b>real-time validated trade signals</b> from "
+        "KOJO ALERT's monitored Telegram sources. Every validated BUY/SELL setup arrives here "
         "within seconds — no app required.\n\n"
         "<b>How it works</b>\n"
         "• Signals are parsed deterministically, then AI-verified\n"
@@ -365,12 +370,12 @@ async def cmd_latest(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _show_latest(message, context):
     async with aiosqlite.connect(context.application.bot_data["db_path"]) as db:
         async with db.execute(
-            "SELECT message_id,message_text,source_url,analysis_json,alert_id "
-            "FROM source_messages WHERE status='done' AND analysis_json IS NOT NULL "
-            "ORDER BY message_id DESC LIMIT 50"
+            "SELECT message_id,message_text,source_url,analysis_json,alert_id,source_channel "
+            "FROM source_messages WHERE status='done' AND is_test=0 AND analysis_json IS NOT NULL "
+            "ORDER BY source_id DESC LIMIT 50"
         ) as cur:
             rows = await cur.fetchall()
-    for message_id, text, url, raw, alert_id in rows:
+    for message_id, text, url, raw, alert_id, source_channel in rows:
         try:
             analysis = json.loads(raw)
         except (ValueError, TypeError):
@@ -381,6 +386,7 @@ async def _show_latest(message, context):
                 "message_id": message_id,
                 "original_text": text,
                 "source_url": url,
+                "source_channel": source_channel,
                 "analysis": analysis,
             }
             await message.reply_text(
@@ -490,7 +496,7 @@ async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "<b>KOJO ALERT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "Real-time trade alerts from <b>@kojoforextrades</b>, delivered in seconds.\n\n"
+        "Real-time trade alerts from multiple monitored Telegram sources, delivered in seconds.\n\n"
         "• Deterministic parser extracts every BUY/SELL setup\n"
         "• AI classifier confirms the post is actionable\n"
         "• Prices come from the parser, never from the AI\n"
@@ -520,12 +526,17 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with db.execute("SELECT COUNT(*) FROM source_messages WHERE status='failed'") as cur:
             failed = (await cur.fetchone())[0]
         async with db.execute(
-            "SELECT message_id,status,is_edit,error_count FROM source_messages ORDER BY message_id DESC LIMIT 5"
+            "SELECT message_id,status,is_edit,error_count,source_channel FROM source_messages ORDER BY source_id DESC LIMIT 5"
         ) as cur:
             recent = await cur.fetchall()
-        async with db.execute("SELECT value FROM state WHERE key='last_seen_id'") as cur:
-            row = await cur.fetchone()
-            last_seen = row[0] if row else "none"
+        async with db.execute("SELECT key,value FROM state WHERE key LIKE 'last_seen_id:%' ORDER BY key") as cur:
+            cursors = await cur.fetchall()
+        async with db.execute(
+            "SELECT source_channel,COUNT(*),SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) FROM source_messages GROUP BY source_channel ORDER BY source_channel"
+        ) as cur:
+            channel_stats = await cur.fetchall()
+        last_seen = ", ".join(f"{key.split(':',1)[1]}:{value}" for key,value in cursors) or "none"
         async with db.execute("SELECT COUNT(*) FROM telegram_outbox WHERE delivered_at IS NULL") as cur:
             tg_pending = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM fcm_outbox_v2 WHERE sent_at IS NULL") as cur:
@@ -541,9 +552,13 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
             possible_dupes = await cur.fetchall()
 
     recent_str = "\n".join(
-        f"  #{mid} — {status}{' (edit)' if is_edit else ''}"
+        f"  {source} #{mid} — {status}{' (edit)' if is_edit else ''}"
         + (f" [errs={ec}]" if ec else "")
-        for mid, status, is_edit, ec in recent
+        for mid, status, is_edit, ec, source in recent
+    ) or "  (none)"
+    channel_stats_str = "\n".join(
+        f"  {source}: {count} messages · {pending_count} pending · {failed_count} failed"
+        for source,count,pending_count,failed_count in channel_stats
     ) or "  (none)"
 
     dupe_warning = ""
@@ -558,7 +573,8 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"<b>Subscribers</b>\n"
         f"  Active: {active_subs} / Total: {total_subs}\n"
-        f"<b>Last seen message ID:</b> {last_seen}\n\n"
+        f"<b>Per-channel cursors (channel ID: message ID):</b> {last_seen}\n\n"
+        f"<b>Messages by source</b>\n{channel_stats_str}\n\n"
         f"<b>Source messages</b>\n"
         f"  Total: {total_sources}\n"
         f"  Pending: {pending}\n"

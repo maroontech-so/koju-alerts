@@ -24,7 +24,7 @@ object NotificationHelper {
                 CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Prominent notifications for new KOJOFOREX trading strategies"
+                description = "Prominent notifications for validated strategies from monitored Telegram sources"
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 350, 180, 350, 180, 650)
                 setSound(

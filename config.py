@@ -7,6 +7,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from channel_registry import parse_channel_refs
+
 load_dotenv()
 
 
@@ -36,7 +38,9 @@ API_HASH = os.getenv("API_HASH", "")
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "kojoforextrades").lstrip("@")
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "kojoforextrades").strip().lstrip("@")
+TELEGRAM_CHANNELS = parse_channel_refs(os.getenv("TELEGRAM_CHANNELS"), CHANNEL_USERNAME)
+TEST_CHANNELS = frozenset(parse_channel_refs(os.getenv("TEST_CHANNELS"), ()))
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "./data/kojo_alerts.sqlite3")
 CONFIDENCE_THRESHOLD = _float("CONFIDENCE_THRESHOLD", 0.75)

@@ -28,6 +28,10 @@ services:
         sync: false
       - key: CHANNEL_USERNAME
         value: kojoforextrades
+      - key: TELEGRAM_CHANNELS
+        value: kojoforextrades,goldvipgroupyy,TradeZone65,Goldempire_TM,kojotestlink
+      - key: TEST_CHANNELS
+        value: kojotestlink
       - key: DATABASE_PATH
         value: /var/data/kojo_alerts.sqlite3
       - key: GROQ_MODEL

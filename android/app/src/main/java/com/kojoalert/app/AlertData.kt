@@ -7,6 +7,7 @@ object AlertData {
     const val EXTRA_TITLE = "title"
     const val EXTRA_BODY = "body"
     const val EXTRA_SOURCE_URL = "source_url"
+    const val EXTRA_SOURCE_CHANNEL = "source_channel"
     const val EXTRA_INSTRUMENT = "instrument"
     const val EXTRA_DIRECTION = "direction"
     const val EXTRA_ORDER_TYPE = "order_type"
@@ -22,6 +23,7 @@ object AlertData {
         EXTRA_TITLE to intent.getStringExtra(EXTRA_TITLE).orEmpty(),
         EXTRA_BODY to intent.getStringExtra(EXTRA_BODY).orEmpty(),
         EXTRA_SOURCE_URL to intent.getStringExtra(EXTRA_SOURCE_URL).orEmpty(),
+        EXTRA_SOURCE_CHANNEL to intent.getStringExtra(EXTRA_SOURCE_CHANNEL).orEmpty(),
         EXTRA_INSTRUMENT to intent.getStringExtra(EXTRA_INSTRUMENT).orEmpty(),
         EXTRA_DIRECTION to intent.getStringExtra(EXTRA_DIRECTION).orEmpty(),
         EXTRA_ORDER_TYPE to intent.getStringExtra(EXTRA_ORDER_TYPE).orEmpty(),
