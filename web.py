@@ -188,6 +188,7 @@ def build_app(db_path: str) -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/stats", handle_stats)
     app.router.add_get("/api/alerts", handle_alerts)
+    app.router.add_get("/api/alerts/since", handle_alerts_since)
     app.router.add_get("/healthz", handle_health)
     # Serve anything else under /static/ as a file
     if STATIC_DIR.exists():
