@@ -149,6 +149,39 @@ async def _migrate_source_messages(db):
     log.warning("Migrated legacy source_messages table; existing records preserved.")
 
 
+async def _suppress_configured_test_sources(db):
+    """Prevent legacy test-channel outbox rows from leaking to production subscribers."""
+    for reference in config.TEST_CHANNELS:
+        ref = str(reference).lower()
+        if ref.startswith("-100") and ref[4:].isdigit():
+            like = f"https://t.me/c/{ref[4:]}/%"
+            await db.execute(
+                "UPDATE source_messages SET is_test=1 WHERE lower(ltrim(source_channel,'@'))=? OR lower(source_url) LIKE ?",
+                (ref, like),
+            )
+        elif not ref.lstrip("-").isdigit():
+            await db.execute(
+                "UPDATE source_messages SET is_test=1 WHERE lower(ltrim(source_channel,'@'))=? OR lower(source_url) LIKE ?",
+                (ref, f"https://t.me/{ref}/%"),
+            )
+    await db.execute(
+        "UPDATE alert_deliveries SET acknowledged=1,next_attempt_at=NULL "
+        "WHERE alert_id IN (SELECT alert_id FROM source_messages WHERE is_test=1 AND alert_id IS NOT NULL)"
+    )
+    await db.execute(
+        "UPDATE telegram_outbox SET delivered_at=COALESCE(delivered_at,?),"
+        "last_error='Suppressed: source is configured as test-only' "
+        "WHERE alert_id IN (SELECT alert_id FROM source_messages WHERE is_test=1 AND alert_id IS NOT NULL)",
+        (config.utcnow(),),
+    )
+    await db.execute(
+        "UPDATE fcm_outbox_v2 SET sent_at=COALESCE(sent_at,?),"
+        "last_error='Suppressed: source is configured as test-only' "
+        "WHERE alert_id IN (SELECT alert_id FROM source_messages WHERE is_test=1 AND alert_id IS NOT NULL)",
+        (config.utcnow(),),
+    )
+
+
 async def init_db():
     config.ensure_db_dir()
     async with db_connect() as db:
@@ -156,6 +189,7 @@ async def init_db():
         await db.execute("PRAGMA busy_timeout=30000")
         await db.executescript(SCHEMA)
         await _migrate_source_messages(db)
+        await _suppress_configured_test_sources(db)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_source_channel_message ON source_messages(source_channel_id,message_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_source_status_pending ON source_messages(status,source_id)")
 
@@ -530,7 +564,7 @@ async def recover_missed_messages(client, channel_info: dict):
         latest=await client.get_messages(channel,limit=1)
         baseline=latest[0].id if latest else 0
         async with db_connect() as db:
-            await db.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            await db.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
                              (state_key,str(baseline)))
             await db.commit()
         log.warning("Initial baseline for %s is message %s; older history will not be broadcast",channel_info["label"],baseline)
