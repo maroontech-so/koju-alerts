@@ -117,3 +117,24 @@ SL@3903.15
 
 Malformed, incomplete or directionally inconsistent signals are rejected from broadcast and remain represented in the stored source analysis for debugging.
 "# koju-alerts" 
+
+
+## Multi-channel Telegram monitoring
+
+Configure the Telegram user account to join every monitored channel, then set the following Render environment variables (or copy them into your local `.env`):
+
+```env
+TELEGRAM_CHANNELS=kojoforextrades,goldvipgroupyy,TradeZone65,Goldempire_TM,kojotestlink
+TEST_CHANNELS=kojotestlink
+```
+
+`TELEGRAM_CHANNELS` accepts comma-separated public usernames, `t.me` links, or private channel IDs in `-100…` form. The worker resolves and monitors each source independently. Message identity and recovery cursors are channel-scoped, so identical Telegram message IDs in different channels do not collide.
+
+Sources listed in `TEST_CHANNELS` are still monitored and parsed, but their signals and corrections are deliberately excluded from the production Telegram and FCM outboxes. A new source starts from its current latest post; it does not replay the channel's full historical archive on first activation. Existing single-channel source records are migrated while retaining their contents.
+
+Run offline registry and parser tests with:
+
+```bash
+python -m unittest -v test_channel_registry.py test_signal_parser.py
+```
+
