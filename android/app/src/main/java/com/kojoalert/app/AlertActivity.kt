@@ -76,11 +76,13 @@ private fun AlertScreen(data: Map<String, String>, onOpenSource: () -> Unit, onC
                     Column(Modifier.padding(19.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(if (isCorrection) "ACTION REQUIRED" else data[AlertData.EXTRA_DIRECTION].orEmpty().ifBlank { "TRADE SETUP" }, color = if (isCorrection) Color(0xFFFF8A80) else AlertGold, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
                         Text(if (isCorrection) "Previous signal may be invalid" else data[AlertData.EXTRA_INSTRUMENT].orEmpty().ifBlank { "Instrument not specified" }, color = Color.White, fontSize = if (isCorrection) 22.sp else 29.sp, fontWeight = FontWeight.Black)
+                        val sourceLabel = data[AlertData.EXTRA_SOURCE_CHANNEL].orEmpty()
+                            .ifBlank { "Telegram channel" }
                         Text(
                             if (isCorrection) {
-                                "The source channel post has been edited. Check the latest version before acting."
+                                "Source: $sourceLabel · The post was edited. Check the latest version before acting."
                             } else {
-                                "Source: " + data[AlertData.EXTRA_SOURCE_CHANNEL].orEmpty().ifBlank { "Telegram channel" }
+                                "Source: $sourceLabel"
                             },
                             color = AlertMuted,
                             fontSize = 12.sp
