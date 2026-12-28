@@ -51,11 +51,17 @@ MAX_PROCESS_RETRIES = int(os.getenv("MAX_PROCESS_RETRIES") or "3")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_messages (
- message_id INTEGER PRIMARY KEY, message_text TEXT NOT NULL, message_date TEXT,
+ source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+ source_channel_id INTEGER NOT NULL DEFAULT 0,
+ source_channel TEXT NOT NULL DEFAULT '',
+ is_test INTEGER NOT NULL DEFAULT 0,
+ message_id INTEGER NOT NULL,
+ message_text TEXT NOT NULL, message_date TEXT,
  source_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', analysis_json TEXT,
  last_error TEXT, updated_at TEXT NOT NULL, content_hash TEXT, alert_id TEXT,
  is_edit INTEGER NOT NULL DEFAULT 0, previous_alert_id TEXT,
- error_count INTEGER NOT NULL DEFAULT 0
+ error_count INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(source_channel_id,message_id)
 );
 CREATE TABLE IF NOT EXISTS subscribers (
  chat_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
@@ -95,12 +101,63 @@ def db_connect():
     return aiosqlite.connect(config.DATABASE_PATH, timeout=30)
 
 
+async def _migrate_source_messages(db):
+    """Upgrade the legacy single-channel table to channel-scoped message identity."""
+    async with db.execute("PRAGMA table_info(source_messages)") as cur:
+        columns = {row[1] for row in await cur.fetchall()}
+    if "source_id" in columns and "source_channel_id" in columns:
+        return
+    await db.execute("ALTER TABLE source_messages RENAME TO source_messages_legacy")
+    await db.execute("""
+        CREATE TABLE source_messages (
+            source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_channel_id INTEGER NOT NULL DEFAULT 0,
+            source_channel TEXT NOT NULL DEFAULT '',
+            is_test INTEGER NOT NULL DEFAULT 0,
+            message_id INTEGER NOT NULL,
+            message_text TEXT NOT NULL,
+            message_date TEXT,
+            source_url TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            analysis_json TEXT,
+            last_error TEXT,
+            updated_at TEXT NOT NULL,
+            content_hash TEXT,
+            alert_id TEXT,
+            is_edit INTEGER NOT NULL DEFAULT 0,
+            previous_alert_id TEXT,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(source_channel_id,message_id)
+        )
+    """)
+    async with db.execute("PRAGMA table_info(source_messages_legacy)") as cur:
+        legacy_columns = {row[1] for row in await cur.fetchall()}
+    defaults = {
+        "message_id":"0","message_text":"''","message_date":"NULL","source_url":"''",
+        "status":"'pending'","analysis_json":"NULL","last_error":"NULL",
+        "updated_at":"CURRENT_TIMESTAMP","content_hash":"NULL","alert_id":"NULL",
+        "is_edit":"0","previous_alert_id":"NULL","error_count":"0",
+    }
+    selected = [name if name in legacy_columns else defaults[name] for name in defaults]
+    await db.execute(
+        "INSERT INTO source_messages(source_channel_id,source_channel,is_test,message_id,message_text,message_date,"
+        "source_url,status,analysis_json,last_error,updated_at,content_hash,alert_id,is_edit,previous_alert_id,error_count) "
+        "SELECT 0, ?, 0, " + ",".join(selected) + " FROM source_messages_legacy",
+        (config.CHANNEL_USERNAME,),
+    )
+    await db.execute("DROP TABLE source_messages_legacy")
+    log.warning("Migrated legacy source_messages table; existing records preserved.")
+
+
 async def init_db():
     config.ensure_db_dir()
     async with db_connect() as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA busy_timeout=30000")
         await db.executescript(SCHEMA)
+        await _migrate_source_messages(db)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_source_channel_message ON source_messages(source_channel_id,message_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_source_status_pending ON source_messages(status,source_id)")
 
         async with db.execute("PRAGMA table_info(source_messages)") as cur:
             cols = {row[1] for row in await cur.fetchall()}
@@ -250,180 +307,154 @@ OUTBOX = OutboxSignal()
 # Message persistence
 # ---------------------------------------------------------------------------
 
-async def save_source_message(message, edited: bool = False) -> bool:
+async def save_source_message(message, channel_info: dict, edited: bool = False) -> bool:
     message_id = int(message.id)
+    channel_id = int(channel_info["id"])
+    source_channel = str(channel_info["label"])
+    is_test = int(bool(channel_info.get("is_test")))
     text = (message.message or "").strip()
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    event_id = f"{message_id}-{digest[:12]}"
+    event_id = f"{channel_id}-{message_id}-{digest[:12]}"
     message_date = message.date.isoformat() if message.date else config.utcnow()
-    source_url = f"https://t.me/{config.CHANNEL_USERNAME}/{message_id}"
+    from channel_registry import message_url
+    source_url = message_url(channel_info, message_id)
     queued = False
-
     async with db_connect() as db:
         async with db.execute(
-            "SELECT content_hash,alert_id,analysis_json FROM source_messages WHERE message_id=?",
-            (message_id,),
+            "SELECT content_hash,alert_id,analysis_json FROM source_messages WHERE source_channel_id=? AND message_id=?",
+            (channel_id, message_id),
         ) as cur:
             existing = await cur.fetchone()
-
         if existing is None:
             await db.execute(
-                """INSERT INTO source_messages(message_id,message_text,message_date,source_url,status,updated_at,content_hash,alert_id,is_edit,previous_alert_id,error_count)
-                   VALUES(?,?,?,?,'pending',?,?,?,0,NULL,0)""",
-                (message_id, text, message_date, source_url, config.utcnow(), digest, event_id),
+                """INSERT INTO source_messages(source_channel_id,source_channel,is_test,message_id,message_text,
+                   message_date,source_url,status,updated_at,content_hash,alert_id,is_edit,previous_alert_id,error_count)
+                   VALUES(?,?,?,?,?,?,?,'pending',?,?,?,0,NULL,0)""",
+                (channel_id,source_channel,is_test,message_id,text,message_date,source_url,config.utcnow(),digest,event_id),
             )
             queued = True
-            log.info("NEW message %s (len=%d): queued", message_id, len(text))
+            log.info("NEW %s message %s queued",source_channel,message_id)
         elif edited and existing[0] != digest:
             previous_alert_id = None
             try:
                 prev = json.loads(existing[2] or "{}")
                 if prev.get("is_strategy") is True or prev.get("correction") is True:
                     previous_alert_id = existing[1]
-            except (TypeError, ValueError):
+            except (TypeError,ValueError):
                 pass
             await db.execute(
-                """UPDATE source_messages SET message_text=?,message_date=?,source_url=?,status='pending',
-                   analysis_json=NULL,last_error=NULL,updated_at=?,content_hash=?,alert_id=?,is_edit=1,previous_alert_id=?,error_count=0
-                   WHERE message_id=?""",
-                (text, message_date, source_url, config.utcnow(), digest, event_id, previous_alert_id, message_id),
+                """UPDATE source_messages SET source_channel=?,is_test=?,message_text=?,message_date=?,source_url=?,
+                   status='pending',analysis_json=NULL,last_error=NULL,updated_at=?,content_hash=?,alert_id=?,
+                   is_edit=1,previous_alert_id=?,error_count=0
+                   WHERE source_channel_id=? AND message_id=?""",
+                (source_channel,is_test,text,message_date,source_url,config.utcnow(),digest,event_id,
+                 previous_alert_id,channel_id,message_id),
             )
             if previous_alert_id:
-                await db.execute(
-                    "UPDATE alert_deliveries SET acknowledged=1,next_attempt_at=NULL WHERE alert_id=?",
-                    (previous_alert_id,),
-                )
+                await db.execute("UPDATE alert_deliveries SET acknowledged=1,next_attempt_at=NULL WHERE alert_id=?",
+                                 (previous_alert_id,))
                 await db.execute(
                     "UPDATE telegram_outbox SET delivered_at=COALESCE(delivered_at,?),last_error='Superseded by an edited source post' "
-                    "WHERE alert_id=? AND delivered_at IS NULL",
-                    (config.utcnow(), previous_alert_id),
-                )
+                    "WHERE alert_id=? AND delivered_at IS NULL",(config.utcnow(),previous_alert_id))
                 await db.execute(
                     "UPDATE fcm_outbox_v2 SET sent_at=COALESCE(sent_at,?),last_error='Superseded by an edited source post' "
-                    "WHERE alert_id=? AND sent_at IS NULL",
-                    (config.utcnow(), previous_alert_id),
-                )
+                    "WHERE alert_id=? AND sent_at IS NULL",(config.utcnow(),previous_alert_id))
             queued = True
-            log.info("EDIT message %s (len=%d): queued (prev_alert=%s)", message_id, len(text), previous_alert_id)
+            log.info("EDIT %s message %s queued (previous alert=%s)",source_channel,message_id,previous_alert_id)
         elif edited:
-            log.info("EDIT message %s ignored: unchanged", message_id)
+            log.info("EDIT %s message %s unchanged",source_channel,message_id)
         else:
-            log.info("DUPLICATE message %s ignored", message_id)
-
+            log.info("DUPLICATE %s message %s ignored",source_channel,message_id)
         await db.execute(
-            "INSERT INTO state(key,value) VALUES('last_seen_id',?) "
+            "INSERT INTO state(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
-            (str(message_id),),
+            (f"last_seen_id:{channel_id}",str(message_id)),
         )
         await db.commit()
     return queued
-
 
 # ---------------------------------------------------------------------------
 # Processing
 # ---------------------------------------------------------------------------
 
-async def process_message(message_id: int):
+async def process_message(channel_id: int, message_id: int):
     async with db_connect() as db:
         async with db.execute(
-            "SELECT message_text,source_url,status,alert_id,content_hash,is_edit,previous_alert_id,error_count "
-            "FROM source_messages WHERE message_id=?",
-            (message_id,),
+            "SELECT message_text,source_url,status,alert_id,content_hash,is_edit,previous_alert_id,error_count,"
+            "source_channel,is_test FROM source_messages WHERE source_channel_id=? AND message_id=?",
+            (int(channel_id),int(message_id)),
         ) as cur:
             row = await cur.fetchone()
     if not row or row[2] != "pending":
         return
-
-    (message_text, source_url, _, alert_id, content_hash,
-     is_edit, previous_alert_id, error_count) = row
-
+    (message_text,source_url,_,alert_id,content_hash,is_edit,previous_alert_id,error_count,source_channel,is_test)=row
     async with db_connect() as db:
-        cur = await db.execute(
-            "UPDATE source_messages SET status='processing',updated_at=? WHERE message_id=? AND status='pending'",
-            (config.utcnow(), message_id),
+        cur=await db.execute(
+            "UPDATE source_messages SET status='processing',updated_at=? "
+            "WHERE source_channel_id=? AND message_id=? AND status='pending'",
+            (config.utcnow(),int(channel_id),int(message_id)),
         )
         await db.commit()
         if cur.rowcount != 1:
             return
-
     try:
-        parsed = parse_signals(message_text)
-        valid = valid_signals(message_text)
-
+        parsed=parse_signals(message_text)
+        valid=valid_signals(message_text)
         if not valid:
-            analysis = {
-                "is_strategy": False, "signals": parsed, "confidence": 0.0,
-                "reason": "No complete, internally consistent trade setup was extracted.",
-            }
+            analysis={"is_strategy":False,"signals":parsed,"confidence":0.0,
+                      "reason":"No complete, internally consistent trade setup was extracted."}
         elif config.GROQ_FAST_PATH and _is_unambiguous(valid):
-            analysis = {
-                "is_strategy": True, "confidence": 0.9,
-                "reason": "fast-path: single unambiguous signal",
-                "signals": valid,
-                "rejected_blocks": [s for s in parsed if not s.get("complete")],
-                "fast_path": True,
-            }
-            log.info("Fast-path classified message %s (skipped Groq)", message_id)
+            analysis={"is_strategy":True,"confidence":0.9,"reason":"fast-path: single unambiguous signal",
+                      "signals":valid,"rejected_blocks":[s for s in parsed if not s.get("complete")],
+                      "fast_path":True}
+            log.info("Fast-path classified %s message %s (skipped Groq)",source_channel,message_id)
         else:
-            verdict = await classify_strategy(message_text, valid)
-            analysis = {
-                **verdict,
-                "signals": valid,
-                "rejected_blocks": [s for s in parsed if not s.get("complete")],
-            }
-
+            verdict=await classify_strategy(message_text,valid)
+            analysis={**verdict,"signals":valid,"rejected_blocks":[s for s in parsed if not s.get("complete")]}
         async with db_connect() as db:
-            cur = await db.execute(
+            cur=await db.execute(
                 "UPDATE source_messages SET status='done',analysis_json=?,last_error=NULL,error_count=0,updated_at=? "
-                "WHERE message_id=? AND content_hash=? AND status='processing'",
-                (json.dumps(analysis, ensure_ascii=False), config.utcnow(), message_id, content_hash),
+                "WHERE source_channel_id=? AND message_id=? AND content_hash=? AND status='processing'",
+                (json.dumps(analysis,ensure_ascii=False),config.utcnow(),int(channel_id),int(message_id),content_hash),
             )
             await db.commit()
             if cur.rowcount != 1:
-                log.info("Discarded stale analysis for edited source message %s", message_id)
+                log.info("Discarded stale analysis for edited %s message %s",source_channel,message_id)
                 return
-
+        metadata={"source_channel_id":int(channel_id),"source_channel":source_channel,"is_test":bool(is_test)}
         if analysis["is_strategy"]:
-            alert = {
-                "alert_id": alert_id,
-                "message_id": message_id,
-                "source_url": source_url,
-                "original_text": message_text,
-                "analysis": analysis,
-            }
-            await _queue_alert(alert_id, message_id, alert)
-            log.info("Validated %s: %d signal(s); queued both transports", alert_id, len(valid))
+            alert={**metadata,"alert_id":alert_id,"message_id":message_id,"source_url":source_url,
+                   "original_text":message_text,"analysis":analysis}
+            if is_test:
+                log.info("TEST ONLY: validated %s message %s; production delivery suppressed",source_channel,message_id)
+            else:
+                await _queue_alert(alert_id,message_id,alert)
+                log.info("Validated %s: %d signal(s); queued Telegram + FCM",alert_id,len(valid))
         elif is_edit and previous_alert_id:
-            correction = {
-                "alert_id": f"{alert_id}-update",
-                "message_id": message_id,
-                "source_url": source_url,
-                "original_text": message_text,
-                "analysis": {
-                    "is_strategy": False, "correction": True, "confidence": 1.0,
-                    "reason": "The original post was edited and no longer contains a valid trade setup.",
-                    "signals": [],
-                },
-            }
-            await _queue_alert(correction["alert_id"], message_id, correction)
-            log.warning("Queued correction for %s", message_id)
+            correction={**metadata,"alert_id":f"{alert_id}-update","message_id":message_id,
+                "source_url":source_url,"original_text":message_text,
+                "analysis":{"is_strategy":False,"correction":True,"confidence":1.0,
+                    "reason":"The original post was edited and no longer contains a valid trade setup.","signals":[]}}
+            if is_test:
+                log.info("TEST ONLY: correction for %s message %s; production delivery suppressed",source_channel,message_id)
+            else:
+                await _queue_alert(correction["alert_id"],message_id,correction)
+                log.warning("Queued source correction for %s message %s",source_channel,message_id)
         else:
-            log.info("Post %s filtered: %s", message_id, analysis.get("reason"))
-
+            log.info("Post %s message %s filtered: %s",source_channel,message_id,analysis.get("reason"))
     except Exception as exc:
-        log.exception("Processing failed for source message %s", message_id)
-        new_count = error_count + 1
-        new_status = "failed" if new_count >= MAX_PROCESS_RETRIES else "pending"
-        if new_status == "failed":
-            log.error("Giving up on source message %s after %d failures", message_id, new_count)
+        log.exception("Processing failed for %s source message %s",source_channel,message_id)
+        new_count=error_count+1
+        new_status="failed" if new_count>=MAX_PROCESS_RETRIES else "pending"
+        if new_status=="failed":
+            log.error("Giving up on %s message %s after %d failures",source_channel,message_id,new_count)
         async with db_connect() as db:
             await db.execute(
                 "UPDATE source_messages SET status=?,error_count=?,last_error=?,updated_at=? "
-                "WHERE message_id=? AND content_hash=? AND status='processing'",
-                (new_status, new_count, str(exc)[:1000], config.utcnow(), message_id, content_hash),
+                "WHERE source_channel_id=? AND message_id=? AND content_hash=? AND status='processing'",
+                (new_status,new_count,str(exc)[:1000],config.utcnow(),int(channel_id),int(message_id),content_hash),
             )
             await db.commit()
-
 
 async def _queue_alert(alert_id: str, message_id: int, alert: dict):
     payload_json = json.dumps(alert, ensure_ascii=False)
@@ -444,12 +475,11 @@ async def _queue_alert(alert_id: str, message_id: int, alert: dict):
 async def process_pending():
     async with db_connect() as db:
         async with db.execute(
-            "SELECT message_id FROM source_messages WHERE status='pending' ORDER BY message_id LIMIT 50"
+            "SELECT source_channel_id,message_id FROM source_messages WHERE status='pending' ORDER BY source_id LIMIT 50"
         ) as cur:
-            rows = await cur.fetchall()
-    for (message_id,) in rows:
-        await process_message(message_id)
-
+            rows=await cur.fetchall()
+    for channel_id,message_id in rows:
+        await process_message(channel_id,message_id)
 
 # ---------------------------------------------------------------------------
 # Telegram monitor
@@ -463,89 +493,121 @@ async def _check_membership(client, channel) -> bool:
         return False
 
 
-async def recover_missed_messages(client, channel):
-    last_seen = await get_state("last_seen_id")
+def _entity_ref(reference: str):
+    ref=str(reference).strip()
+    if ref.lstrip("-").isdigit():
+        return int(ref)
+    return ref.lstrip("@")
+
+
+async def _adopt_legacy_channel_data(channel_info: dict):
+    channel_id=int(channel_info["id"])
+    source_ref=str(channel_info.get("configured_ref") or "").lower()
+    async with db_connect() as db:
+        await db.execute(
+            "UPDATE source_messages SET source_channel_id=?,source_channel=?,is_test=? "
+            "WHERE source_channel_id=0 AND lower(source_channel)=?",
+            (channel_id,channel_info["label"],int(bool(channel_info.get("is_test"))),source_ref),
+        )
+        await db.commit()
+    if source_ref==config.CHANNEL_USERNAME.lower():
+        key=f"last_seen_id:{channel_id}"
+        if await get_state(key) is None:
+            legacy=await get_state("last_seen_id")
+            if legacy is not None:
+                async with db_connect() as db:
+                    await db.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?,?)",(key,str(legacy)))
+                    await db.commit()
+
+
+async def recover_missed_messages(client, channel_info: dict):
+    channel=channel_info["entity"]
+    channel_id=int(channel_info["id"])
+    await _adopt_legacy_channel_data(channel_info)
+    state_key=f"last_seen_id:{channel_id}"
+    last_seen=await get_state(state_key)
     if last_seen is None:
-        latest = await client.get_messages(channel, limit=1)
-        baseline = latest[0].id if latest else 0
+        latest=await client.get_messages(channel,limit=1)
+        baseline=latest[0].id if latest else 0
         async with db_connect() as db:
-            await db.execute(
-                "INSERT INTO state(key,value) VALUES('last_seen_id',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
-                (str(baseline),),
-            )
+            await db.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             (state_key,str(baseline)))
             await db.commit()
-        log.warning("Initial baseline set to message %s; older history will not be broadcast", baseline)
+        log.warning("Initial baseline for %s is message %s; older history will not be broadcast",channel_info["label"],baseline)
         return
-    log.info("Recovering channel messages after ID %s", last_seen)
-    count = 0
-    async for message in client.iter_messages(channel, min_id=int(last_seen), reverse=True):
-        if await save_source_message(message, edited=False):
-            count += 1
-    log.info("Recovery fetched %d new message(s)", count)
-    await process_pending()
+    log.info("Recovering %s messages after ID %s",channel_info["label"],last_seen)
+    count=0
+    async for message in client.iter_messages(channel,min_id=int(last_seen),reverse=True):
+        if await save_source_message(message,channel_info,edited=False):
+            count+=1
+    log.info("Recovery for %s queued %d new message(s)",channel_info["label"],count)
+    if count:
+        await process_pending()
+
+
+async def _handle_channel_message(message,channel_info: dict,edited: bool):
+    try:
+        if await save_source_message(message,channel_info,edited=edited):
+            await process_message(int(channel_info["id"]),int(message.id))
+    except Exception:
+        kind="EDIT" if edited else "NEW"
+        log.exception("%s handler failed for %s message %s",kind,channel_info["label"],message.id)
 
 
 async def monitor_loop():
-    client = TelegramClient(
-        StringSession(config.SESSION_STRING),
-        config.API_ID, config.API_HASH,
-        connection_retries=None, retry_delay=5, auto_reconnect=True,
-    )
+    client=TelegramClient(StringSession(config.SESSION_STRING),config.API_ID,config.API_HASH,
+                          connection_retries=None,retry_delay=5,auto_reconnect=True)
     while True:
+        handlers=[]
         try:
             await client.connect()
             if not await client.is_user_authorized():
                 raise RuntimeError("Telethon session is not authorised; verify SESSION_STRING")
-            channel = await client.get_entity(config.CHANNEL_USERNAME)
-            if not await _check_membership(client, channel):
-                log.error("NOT a member of @%s — real-time updates will NOT flow", config.CHANNEL_USERNAME)
+            ready=0
+            for reference in config.TELEGRAM_CHANNELS:
+                try:
+                    entity=await client.get_entity(_entity_ref(reference))
+                    from channel_registry import channel_metadata
+                    info=channel_metadata(entity,reference,config.TEST_CHANNELS)
+                    info["entity"]=entity
+                    if not await _check_membership(client,entity):
+                        log.error("NOT A MEMBER: %s — updates are disabled for this source",info["label"])
+                        continue
+                    await _adopt_legacy_channel_data(info)
+                    async def on_new(event,channel=info):
+                        asyncio.create_task(_handle_channel_message(event.message,channel,False))
+                    async def on_edit(event,channel=info):
+                        asyncio.create_task(_handle_channel_message(event.message,channel,True))
+                    new_builder=events.NewMessage(chats=entity)
+                    edit_builder=events.MessageEdited(chats=entity)
+                    client.add_event_handler(on_new,new_builder)
+                    client.add_event_handler(on_edit,edit_builder)
+                    handlers.extend([(on_new,new_builder),(on_edit,edit_builder)])
+                    await recover_missed_messages(client,info)
+                    ready+=1
+                    suffix=" [TEST ONLY; production delivery disabled]" if info["is_test"] else ""
+                    log.info("Monitoring %s (channel_id=%s)%s",info["label"],info["id"],suffix)
+                except Exception as exc:
+                    log.error("Could not initialise channel %s; remaining sources continue: %s: %s",
+                              reference,type(exc).__name__,str(exc)[:250])
+            if not ready:
+                log.error("No configured Telegram channels are currently accessible.")
             else:
-                log.info("Confirmed membership in @%s", config.CHANNEL_USERNAME)
-
-            async def _handle_new(msg):
-                try:
-                    if await save_source_message(msg, edited=False):
-                        await process_message(msg.id)
-                except Exception:
-                    log.exception("Failed to handle NEW message %s", msg.id)
-
-            async def _handle_edit(msg):
-                try:
-                    if await save_source_message(msg, edited=True):
-                        await process_message(msg.id)
-                except Exception:
-                    log.exception("Failed to handle EDIT message %s", msg.id)
-
-            async def on_new(event):
-                msg = event.message
-                asyncio.create_task(_handle_new(msg))
-
-            async def on_edit(event):
-                msg = event.message
-                asyncio.create_task(_handle_edit(msg))
-
-            new_builder = events.NewMessage(chats=channel)
-            edit_builder = events.MessageEdited(chats=channel)
-            client.add_event_handler(on_new, new_builder)
-            client.add_event_handler(on_edit, edit_builder)
-            try:
-                await recover_missed_messages(client, channel)
-                log.info("Monitoring public channel @%s", config.CHANNEL_USERNAME)
-                await client.run_until_disconnected()
-            finally:
-                try:
-                    client.remove_event_handler(on_new, new_builder)
-                    client.remove_event_handler(on_edit, edit_builder)
-                except Exception:
-                    pass
+                log.info("Multi-channel monitoring active for %d/%d configured sources",ready,len(config.TELEGRAM_CHANNELS))
+            await client.run_until_disconnected()
+            log.warning("Telethon connection ended; reconnecting channel handlers.")
             await asyncio.sleep(5)
         except asyncio.CancelledError:
             raise
         except Exception:
-            log.exception("Telegram monitor error; reconnecting")
+            log.exception("Telegram multi-channel monitor error; reconnecting")
             await asyncio.sleep(8)
         finally:
+            for callback,builder in handlers:
+                try:
+                    client.remove_event_handler(callback,builder)
+                except Exception:
+                    pass
             try:
                 if client.is_connected():
                     await client.disconnect()
@@ -554,49 +616,47 @@ async def monitor_loop():
 
 
 async def channel_poll_loop():
+    """Recover each source independently; one inaccessible channel cannot block others."""
     await asyncio.sleep(30)
     while True:
-        client = None
+        client=None
         try:
-            last_seen = await get_state("last_seen_id")
-            if last_seen is not None:
-                client = TelegramClient(
-                    StringSession(config.SESSION_STRING),
-                    config.API_ID, config.API_HASH,
-                    connection_retries=3, retry_delay=2, auto_reconnect=False,
-                )
+            client=TelegramClient(StringSession(config.SESSION_STRING),config.API_ID,config.API_HASH,
+                                  connection_retries=3,retry_delay=2,auto_reconnect=False)
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise RuntimeError("Telethon session is not authorised during recovery polling")
+            for reference in config.TELEGRAM_CHANNELS:
                 try:
-                    await client.connect()
-                    if await client.is_user_authorized():
-                        channel = await client.get_entity(config.CHANNEL_USERNAME)
-                        new_count = 0
-                        async for message in client.iter_messages(
-                            channel, min_id=int(last_seen), reverse=True, limit=50
-                        ):
-                            if await save_source_message(message, edited=False):
-                                new_count += 1
-                        if new_count:
-                            log.info("channel_poll recovered %d missed message(s)", new_count)
-                            await process_pending()
+                    entity=await client.get_entity(_entity_ref(reference))
+                    from channel_registry import channel_metadata
+                    info=channel_metadata(entity,reference,config.TEST_CHANNELS)
+                    info["entity"]=entity
+                    if not await _check_membership(client,entity):
+                        log.error("Recovery skipped %s: monitoring account is not a member",info["label"])
+                        continue
+                    await recover_missed_messages(client,info)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning("channel_poll error: %s: %s", type(exc).__name__, str(exc)[:200])
-                finally:
-                    try:
-                        if client.is_connected():
-                            await client.disconnect()
-                    except Exception:
-                        pass
+                    log.warning("Recovery poll failed for %s; continuing: %s: %s",
+                                reference,type(exc).__name__,str(exc)[:250])
+            await process_pending()
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("channel_poll_loop error")
+        finally:
+            if client is not None:
+                try:
+                    if client.is_connected():
+                        await client.disconnect()
+                except Exception:
+                    pass
         try:
             await asyncio.sleep(config.CHANNEL_POLL_SECONDS)
         except asyncio.CancelledError:
             raise
-
 
 # ---------------------------------------------------------------------------
 # Outbox drain
