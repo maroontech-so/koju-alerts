@@ -507,9 +507,12 @@ async def _queue_alert(alert_id: str, message_id: int, alert: dict):
 
 
 async def process_pending():
+    # source_channel_id=0 is reserved for legacy rows until the original
+    # configured channel resolves and adopts them during monitor startup.
     async with db_connect() as db:
         async with db.execute(
-            "SELECT source_channel_id,message_id FROM source_messages WHERE status='pending' ORDER BY source_id LIMIT 50"
+            "SELECT source_channel_id,message_id FROM source_messages "
+            "WHERE status='pending' AND source_channel_id<>0 ORDER BY source_id LIMIT 50"
         ) as cur:
             rows=await cur.fetchall()
     for channel_id,message_id in rows:
@@ -628,6 +631,8 @@ async def monitor_loop():
                 log.error("No configured Telegram channels are currently accessible.")
             else:
                 log.info("Multi-channel monitoring active for %d/%d configured sources",ready,len(config.TELEGRAM_CHANNELS))
+                # Legacy rows are now associated with the original channel; safe to drain.
+                await process_pending()
             await client.run_until_disconnected()
             log.warning("Telethon connection ended; reconnecting channel handlers.")
             await asyncio.sleep(5)
