@@ -114,7 +114,11 @@ def format_alert(alert: dict, reminder: bool = False) -> str:
         "",
         "━━━━━━━━━━━━━━━━━━━━━━━━━",
         f"✅ AI-verified · Confidence {confidence}%",
-        f'🔗 <a href="{esc(alert.get("source_url"))}">Open original KOJOFOREX post</a>',
+    ])
+    if alert.get("source_channel"):
+        lines.append(f"📡 <b>Source:</b> {esc(alert.get('source_channel'))}")
+    lines.extend([
+        f'🔗 <a href="{esc(alert.get("source_url"))}">Open original source post</a>',
         "",
         "<i>Manage your risk. Verify every level against the original post. "
         "Not financial advice.</i>",
@@ -230,8 +234,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔔 <b>KOJO ALERTS ACTIVATED</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"Welcome, {esc(user.first_name or 'trader')}.\n\n"
-        "You are now subscribed to <b>real-time trade signals</b> from "
-        "<b>@kojoforextrades</b>. Every validated BUY/SELL setup arrives here "
+        "You are now subscribed to <b>real-time validated trade signals</b> from "
+        "KOJO ALERT's monitored Telegram sources. Every validated BUY/SELL setup arrives here "
         "within seconds — no app required.\n\n"
         "<b>How it works</b>\n"
         "• Signals are parsed deterministically, then AI-verified\n"
@@ -365,12 +369,12 @@ async def cmd_latest(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _show_latest(message, context):
     async with aiosqlite.connect(context.application.bot_data["db_path"]) as db:
         async with db.execute(
-            "SELECT message_id,message_text,source_url,analysis_json,alert_id "
-            "FROM source_messages WHERE status='done' AND analysis_json IS NOT NULL "
-            "ORDER BY message_id DESC LIMIT 50"
+            "SELECT message_id,message_text,source_url,analysis_json,alert_id,source_channel "
+            "FROM source_messages WHERE status='done' AND is_test=0 AND analysis_json IS NOT NULL "
+            "ORDER BY source_id DESC LIMIT 50"
         ) as cur:
             rows = await cur.fetchall()
-    for message_id, text, url, raw, alert_id in rows:
+    for message_id, text, url, raw, alert_id, source_channel in rows:
         try:
             analysis = json.loads(raw)
         except (ValueError, TypeError):
@@ -381,6 +385,7 @@ async def _show_latest(message, context):
                 "message_id": message_id,
                 "original_text": text,
                 "source_url": url,
+                "source_channel": source_channel,
                 "analysis": analysis,
             }
             await message.reply_text(
@@ -490,7 +495,7 @@ async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "<b>KOJO ALERT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "Real-time trade alerts from <b>@kojoforextrades</b>, delivered in seconds.\n\n"
+        "Real-time trade alerts from multiple monitored Telegram sources, delivered in seconds.\n\n"
         "• Deterministic parser extracts every BUY/SELL setup\n"
         "• AI classifier confirms the post is actionable\n"
         "• Prices come from the parser, never from the AI\n"
