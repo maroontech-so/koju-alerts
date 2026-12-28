@@ -75,7 +75,7 @@ private fun KojoHome(onOpenChannel: () -> Unit) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("STRATEGY ALERTS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
                         Text("Stay ahead of the signal.", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-                        Text("KOJO ALERT watches the KOJOFOREX channel and notifies you when an actionable trading strategy is detected.", color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
+                        Text("KOJO ALERT monitors multiple configured Telegram trading channels and notifies you when a complete, validated strategy is detected.", color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             Box(Modifier.size(8.dp).background(Color(0xFF48D597), RoundedCornerShape(50)))
                             Text("Android push + Telegram fallback", color = Color(0xFFB9C8D8), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
