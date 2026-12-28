@@ -71,6 +71,7 @@ def build_fcm_payload(alert: dict, signal: dict, index: int) -> dict[str, str]:
         "alert_id": alert_id,
         "message_id": str(message_id),
         "source_url": _s(alert.get("source_url"), 300),
+        "source_channel": _s(alert.get("source_channel"), 100),
         # Display
         "title": f"KOJO ALERT — {direction} {instrument}",
         "body": f"{order} · Entry {signal.get('entry')} · SL {signal.get('stop_loss')}",
@@ -100,6 +101,7 @@ def _correction_payload(alert: dict) -> dict[str, str]:
         "alert_id": _s(alert.get("alert_id") or alert.get("message_id"), 64),
         "message_id": str(alert["message_id"]),
         "source_url": _s(alert.get("source_url"), 300),
+        "source_channel": _s(alert.get("source_channel"), 100),
         "title": "KOJO ALERT — SOURCE POST UPDATED",
         "body": "The original trading post was edited. Review it before acting on the previous signal.",
         "instrument": "",
@@ -138,7 +140,7 @@ def send_topic_alert(alert: dict) -> list[str]:
             android=messaging.AndroidConfig(
                 priority="high",
                 ttl=timedelta(weeks=4),
-                collapse_key=f"kojo-{payload['message_id']}",
+                collapse_key=f"kojo-{payload['alert_id'][:40]}",
                 direct_boot_ok=True,
             ),
         )
